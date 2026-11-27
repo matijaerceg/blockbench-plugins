@@ -29,6 +29,7 @@
 			const MAX_PITCH_ANGLE = Math.PI * 0.5 * 0.99;
 
 			const pressed_keys_codes = new Set();
+			const captured_until_keyup = new Set();
 			let captured_target_distance = 0.0;
 			let runtime_speed_multiplier = 1.0;
 			let speed_iteration = 0;
@@ -37,9 +38,9 @@
 			const temp_camera_euler = new Euler();
 
 			const navigation_keybinds = [];
-			const addKeybindItem = (id_suffix, icon, key) => {
+			const addKeybindItem = (id_suffix, icon, key, label = id_suffix.charAt(0).toUpperCase() + id_suffix.slice(1)) => {
 				const keybind = deleteOnUnload(new KeybindItem("fly_mode_move_" + id_suffix, {
-					name: "Fly Mode: Move " + id_suffix.charAt(0).toUpperCase() + id_suffix.slice(1),
+					name: "Fly Mode: Move " + label,
 					icon, category: "navigate", keybind: new Keybind({ key, ctrl: null })}));
 				navigation_keybinds.push(keybind);
 				return keybind;
@@ -49,8 +50,8 @@
 			const move_backward = addKeybindItem("backward", "arrow_downward", "S");
 			const move_left     = addKeybindItem("left",     "arrow_back",     "A");
 			const move_right    = addKeybindItem("right",    "arrow_forward",  "D");
-			const move_down     = addKeybindItem("down",     "expand_more",    16 );
-			const move_up       = addKeybindItem("up",       "expand_less",    32 );
+			const move_down     = addKeybindItem("world_down", "expand_more", "Q", "Down");
+			const move_up       = addKeybindItem("world_up",   "expand_less", "E", "Up");
 			const move_faster   = addKeybindItem("faster",   "expand_less",    17 );
 			const move_slower   = addKeybindItem("slower",   "expand_less",    18 );
 
@@ -135,14 +136,23 @@
 			};
 
 			deleteOnUnload(Blockbench.on("press_key", data => {
-				if (!gesture) return;
-				if (getFocusedTextInput()) return;
-				if (!navigation_keybinds.find(k => k.keybind.key === data.event.keyCode)) return;
+				const {keyCode, repeat} = data.event;
+				// A held flight key can keep repeating after the mouse button is released.
+				if (repeat && captured_until_keyup.has(keyCode)) {
+					data.capture();
+					return;
+				}
+				if (!gesture || getFocusedTextInput()) return;
+				if (!navigation_keybinds.find(k => k.keybind.key === keyCode)) return;
 				activate();
-				pressed_keys_codes.add(data.event.keyCode);
+				pressed_keys_codes.add(keyCode);
+				captured_until_keyup.add(keyCode);
 				data.capture();
 			}));
-			addDocumentEventListener("keyup", event => pressed_keys_codes.delete(event.keyCode));
+			addDocumentEventListener("keyup", event => {
+				pressed_keys_codes.delete(event.keyCode);
+				captured_until_keyup.delete(event.keyCode);
+			});
 
 			addDocumentEventListener("mousedown", event => {
 				const preview = Preview.selected;
@@ -161,8 +171,12 @@
 				if (document.pointerLockElement === gesture.preview.canvas) gesture.locked = true;
 				else if (gesture.locked) deactivate();
 			});
-			window.addEventListener("blur", deactivate);
-			disposers.push(() => window.removeEventListener("blur", deactivate));
+			function onWindowBlur() {
+				captured_until_keyup.clear();
+				deactivate();
+			}
+			window.addEventListener("blur", onWindowBlur);
+			disposers.push(() => window.removeEventListener("blur", onWindowBlur));
 			addDocumentEventListener("mousemove", event => {
 				if (!gesture) return;
 				if (!(event.buttons & 2)) return deactivate();
@@ -205,19 +219,20 @@
 				if (pressed_keys_codes.has(move_backward.keybind.key)) temp_movement.z += 1;
 				if (pressed_keys_codes.has(move_left    .keybind.key)) temp_movement.x -= 1;
 				if (pressed_keys_codes.has(move_right   .keybind.key)) temp_movement.x += 1;
+				const { object, target } = gesture.preview.controls;
+				// WASD follows the view. Q and E change height along the world's Y axis.
+				temp_movement.applyEuler(object.rotation);
 				if (pressed_keys_codes.has(move_down    .keybind.key)) temp_movement.y -= 1;
 				if (pressed_keys_codes.has(move_up      .keybind.key)) temp_movement.y += 1;
 				if (temp_movement.lengthSq() === 0) return;
 				temp_movement.normalize();
-
-				const { object, target } = gesture.preview.controls;
 
 				const speed = base_speed.value * 0.01 * runtime_speed_multiplier * (
 					pressed_keys_codes.has(move_faster.keybind.key) ?  move_faster_multiplier.value :
 					pressed_keys_codes.has(move_slower.keybind.key) ?  move_slower_multiplier.value :
 					1.0);
 				
-				temp_movement.applyEuler(object.rotation).multiplyScalar(speed);
+				temp_movement.multiplyScalar(speed);
 
 				object.position.add(temp_movement);
 				target.add(temp_movement);

@@ -8,7 +8,7 @@ Fly Mode adds FPS-style viewport navigation to Blockbench, letting you fly throu
 2. Hold **Right Mouse Button** to activate flight control.
 3. Move the mouse to **look around** (yaw and pitch).
 4. Use **W/A/S/D** to move forward/left/backward/right.
-5. Use **Space/Shift** to move up/down (rebindable).
+5. Use **Q** to descend and **E** to rise vertically, even when looking up or down. Both keys are rebindable.
 6. Scroll the **mouse wheel** while flying to adjust movement speed on the fly.
 
 ### Configuration
