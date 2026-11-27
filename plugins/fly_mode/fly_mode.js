@@ -90,29 +90,37 @@
 			}));
 			MenuBar.menus.view.addAction(fly_mode_toggle);
 
-			const canActivate = () => !is_active && enabled.value && !Preview.selected.isOrtho;
-
+			// Reserve the native camera controls on press, but keep a tap as a context click.
+			let gesture = null;
+			let activation_timer = null;
 			function activate() {
-				activation_timer = null;
-				pending_movement_sq = 0;
-				if (!canActivate()) return;
-				document.body.requestPointerLock().then(() => {
-					if (!canActivate()) return;
-					is_active = true;
-					pressed_keys_codes.clear();
-					const controls = Preview.selected.controls;
-					controls.enabled = false;
-					captured_target_distance = controls.object.position.distanceTo(controls.target);
+				if (!gesture || is_active) return;
+				clearTimeout(activation_timer);
+				is_active = true;
+				const current = gesture;
+				const {canvas, controls} = current.preview;
+				current.preview.static_rclick = false;
+				captured_target_distance = controls.object.position.distanceTo(controls.target);
+				// Mouse look already works while the browser is acquiring pointer lock.
+				canvas.requestPointerLock()?.then(() => {
+					if (gesture !== current && document.pointerLockElement === canvas && gesture?.preview.canvas !== canvas) {
+						document.exitPointerLock();
+					}
+				}).catch(() => {
+					if (gesture === current) deactivate();
 				});
 			}
 
 			function deactivate() {
-				if (!is_active) return;
+				if (!gesture) return;
+				const {canvas, controls} = gesture.preview;
+				gesture = null;
+				clearTimeout(activation_timer);
 				is_active = false;
 				pressed_keys_codes.clear();
-				document.exitPointerLock();
-				captured_target_distance = 0.0;
-				Preview.selected.controls.enabled = true;
+				if (document.pointerLockElement === canvas) document.exitPointerLock();
+				captured_target_distance = 0;
+				controls.enabled = true;
 			}
 
 			function addDocumentEventListener(type, listener, options) {
@@ -127,48 +135,41 @@
 			};
 
 			deleteOnUnload(Blockbench.on("press_key", data => {
-				if (!is_active) return;
+				if (!gesture) return;
 				if (getFocusedTextInput()) return;
 				if (!navigation_keybinds.find(k => k.keybind.key === data.event.keyCode)) return;
+				activate();
 				pressed_keys_codes.add(data.event.keyCode);
 				data.capture();
 			}));
 			addDocumentEventListener("keyup", event => pressed_keys_codes.delete(event.keyCode));
 
-			const ACTIVATION_DELAY_MS = 200;
-			const ACTIVATION_MOVE_THRESHOLD_SQ = 25;
-			let is_right_mouse_button_pressed = false;
-			let activation_timer = null;
-			let pending_movement_sq = 0;
-			function updateRightMouseDown(event) {
-				const previous_is_right_mouse_button_pressed = is_right_mouse_button_pressed;
-				is_right_mouse_button_pressed = event.buttons & 2;
-				if (previous_is_right_mouse_button_pressed === is_right_mouse_button_pressed) return;
-				if (is_right_mouse_button_pressed) {
-					pending_movement_sq = 0;
-					activation_timer = setTimeout(activate, ACTIVATION_DELAY_MS);
-				} else {
-					if (activation_timer !== null) {
-						clearTimeout(activation_timer);
-						activation_timer = null;
-						pending_movement_sq = 0;
-					} else deactivate();
-				}
-			}
+			addDocumentEventListener("mousedown", event => {
+				const preview = Preview.selected;
+				if (event.button !== 2 || event.buttons !== 2 || gesture || !enabled.value ||
+					!preview || preview.isOrtho || !preview.controls.enabled || event.target !== preview.canvas) return;
+				gesture = {preview, locked: false};
+				preview.controls.enabled = false;
+				activation_timer = setTimeout(activate, 200);
+			}, true);
 
-			addDocumentEventListener("mousedown", updateRightMouseDown);
-			addDocumentEventListener("mouseup", updateRightMouseDown);
-			addDocumentEventListener("mousemove", (event) => {
-				if (activation_timer !== null) {
-					pending_movement_sq += event.movementX ** 2 + event.movementY ** 2;
-					if (pending_movement_sq >= ACTIVATION_MOVE_THRESHOLD_SQ) {
-						clearTimeout(activation_timer);
-						activate();
-					}
-				}
-				if (!is_active) return;
-				const { movementX, movementY } = event;
-				const { object, target } = Preview.selected.controls;
+			addDocumentEventListener("mouseup", event => {
+				if (event.button === 2) deactivate();
+			}, true);
+			addDocumentEventListener("pointerlockchange", () => {
+				if (!gesture) return;
+				if (document.pointerLockElement === gesture.preview.canvas) gesture.locked = true;
+				else if (gesture.locked) deactivate();
+			});
+			window.addEventListener("blur", deactivate);
+			disposers.push(() => window.removeEventListener("blur", deactivate));
+			addDocumentEventListener("mousemove", event => {
+				if (!gesture) return;
+				if (!(event.buttons & 2)) return deactivate();
+				const {movementX, movementY} = event;
+				if (!movementX && !movementY) return;
+				activate();
+				const {object, target} = gesture.preview.controls;
 
 				temp_camera_euler.setFromQuaternion(object.quaternion, "YXZ");
 				temp_camera_euler.x = Math.clamp(
@@ -198,7 +199,7 @@
 			}, {passive: false});
 
 			addBlockbenchListener("render_frame", () => {
-				if (!is_active && !pressed_keys_codes.size) return;
+				if (!is_active || !pressed_keys_codes.size) return;
 				temp_movement.set(0.0, 0.0, 0.0);
 				if (pressed_keys_codes.has(move_forward .keybind.key)) temp_movement.z -= 1;
 				if (pressed_keys_codes.has(move_backward.keybind.key)) temp_movement.z += 1;
@@ -209,7 +210,7 @@
 				if (temp_movement.lengthSq() === 0) return;
 				temp_movement.normalize();
 
-				const { object, target } = Preview.selected.controls;
+				const { object, target } = gesture.preview.controls;
 
 				const speed = base_speed.value * 0.01 * runtime_speed_multiplier * (
 					pressed_keys_codes.has(move_faster.keybind.key) ?  move_faster_multiplier.value :
@@ -222,8 +223,7 @@
 				target.add(temp_movement);
 			});
 
-			disposers.push(() => { if (is_active) deactivate(); });
-			disposers.push(() => clearTimeout(activation_timer));
+			disposers.push(deactivate);
 			disposers.push(() => clearTimeout(speed_toast_timer));
 		},
 		onunload() {
