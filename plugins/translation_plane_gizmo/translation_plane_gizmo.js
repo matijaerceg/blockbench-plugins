@@ -72,6 +72,7 @@
     let lastHoveredPlane = null;
     let dragPreview = null;
     let dragPointerId = null;
+    let pivotDrag = null;
     let initTimeout = null;
 
     /**
@@ -311,14 +312,12 @@
             if (!show) return;
 
             if (hasValidSelection) {
-                if (handle.userData.offset) {
-                    const offset = handle.userData.offset;
-                    handle.position.x = center.x + offset.x * scaledOffsetMultiplier;
-                    handle.position.y = center.y + offset.y * scaledOffsetMultiplier;
-                    handle.position.z = center.z + offset.z * scaledOffsetMultiplier;
-                } else {
-                    handle.position.copy(center);
+                const offset = handle.userData.offset;
+                handle.position.copy(offset).multiplyScalar(scaledOffsetMultiplier);
+                if (Toolbox.selected.id === 'pivot_tool') {
+                    handle.position.applyQuaternion(Transformer.quaternion);
                 }
+                handle.position.add(center);
 
                 let isParentSpace = false;
                 let parentRotation = null;
@@ -344,7 +343,9 @@
                     parentRotation = Transformer.rotation;
                 }
                 
-                if (isParentSpace && parentRotation) {
+                if (Toolbox.selected.id === 'pivot_tool') {
+                    handle.quaternion.setFromEuler(handle.userData.originalRotation).premultiply(Transformer.quaternion);
+                } else if (isParentSpace && parentRotation) {
                     const baseRotation = handle.userData.originalRotation || new THREE.Euler(0, 0, 0);
                     const parentQuat = new THREE.Quaternion().setFromEuler(parentRotation);
                     const baseQuat = new THREE.Quaternion().setFromEuler(baseRotation);
@@ -456,11 +457,59 @@
         }
     }
 
+    function startPivotDrag(handle) {
+        const selection = Format.bone_rig && Group.first_selected ? Group.multi_selected : Outliner.selected;
+        const targets = selection.filter(node => node.mesh?.parent && typeof node.transferOrigin === 'function');
+        if (!targets.length) return null;
+
+        // Moving a bone pivot can compensate its children's coordinates. Undo must cover them too.
+        const affected = new Set(targets);
+        for (const node of targets) node.forEachChild?.(child => affected.add(child));
+        return {
+            targets,
+            elements: [...affected].filter(node => !(node instanceof Group)),
+            groups: [...affected].filter(node => node instanceof Group),
+            start: Transformer.getWorldPosition(new THREE.Vector3()),
+            planeRotation: handle.getWorldQuaternion(new THREE.Quaternion()),
+            edited: false
+        };
+    }
+
+    function movePivots(worldDelta, snap) {
+        const {targets, elements, groups, start, planeRotation} = pivotDrag;
+        const delta = worldDelta.applyQuaternion(planeRotation.clone().invert());
+        delta.z = 0;
+        if (snap) delta.divideScalar(PLANE_CONFIG.gridSize).round().multiplyScalar(PLANE_CONFIG.gridSize);
+        if (delta.equals(dragAppliedDelta)) return;
+        dragAppliedDelta.copy(delta);
+        if (!pivotDrag.edited && PLANE_CONFIG.enableUndo) Undo.initEdit({elements, groups});
+        pivotDrag.edited = true;
+
+        const destination = delta.applyQuaternion(planeRotation).add(start);
+        for (const node of targets) {
+            const parent = node.mesh.parent;
+            const current = parent.worldToLocal(node.mesh.getWorldPosition(new THREE.Vector3()));
+            const offset = parent.worldToLocal(destination.clone()).sub(current);
+            const origin = new THREE.Vector3().fromArray(node.origin).add(offset);
+            node.transferOrigin(origin.toArray());
+        }
+        Canvas.updateView({
+            elements, element_aspects: {geometry: true, transform: true},
+            groups, group_aspects: {transform: true}, selection: true
+        });
+        if (Modes.animate) Animator.preview();
+        Transformer.updateSelection();
+    }
+
     function onMouseDown(event) {
         if (event.button !== 0 || event.pointerType === 'touch' || isDragging) return;
         const preview = getPreview(event);
         const hit = pickVisiblePlane(event, preview);
         if (!hit) return;
+        if (Toolbox.selected.id === 'pivot_tool') {
+            pivotDrag = startPivotDrag(hit.object);
+            if (!pivotDrag) return;
+        }
 
         // Blockbench selects the model on canvas pointerdown. Claim only a handle hit
         // during capture, before the selection or the native transform can change.
@@ -478,7 +527,7 @@
         dragStartPoint = hit.point.clone();
         dragAppliedDelta = new THREE.Vector3(0, 0, 0);
 
-        if (PLANE_CONFIG.enableUndo && Undo && Undo.initEdit) {
+        if (!pivotDrag && PLANE_CONFIG.enableUndo && Undo && Undo.initEdit) {
             const undoable = (Outliner.selected || []).filter(el => typeof el.getUndoCopy === 'function');
             Undo.initEdit({
                 elements: undoable,
@@ -507,6 +556,11 @@
         if (!ray.ray.intersectPlane(plane, intersectPoint)) return;
 
         const worldDelta = intersectPoint.clone().sub(dragStartPoint);
+        const snapping = PLANE_CONFIG.snapToGrid !== (event.shiftKey === true);
+        if (pivotDrag) {
+            movePivots(worldDelta, snapping);
+            return;
+        }
 
         let isParentSpace = false;
         let parentRotation = null;
@@ -558,7 +612,6 @@
             desired.z = worldDelta.dot(parentZAxis);
         }
 
-        const snapping = PLANE_CONFIG.snapToGrid ^ (event.shiftKey === true);
         if (snapping) {
             const g = PLANE_CONFIG.gridSize;
             desired.x = Math.round(desired.x / g) * g;
@@ -586,11 +639,12 @@
         if (!isDragging || (event && event.pointerId !== dragPointerId)) return;
         event?.stopPropagation();
 
-        if (PLANE_CONFIG.enableUndo && Undo && Undo.finishEdit) {
-            Undo.finishEdit('Plane Translation');
+        if (PLANE_CONFIG.enableUndo && Undo && Undo.finishEdit && (!pivotDrag || pivotDrag.edited)) {
+            Undo.finishEdit(pivotDrag ? 'Move pivot' : 'Plane Translation');
         }
 
         isDragging = false;
+        pivotDrag = null;
         currentDragPlane = null;
         dragStartPoint = null;
         dragAppliedDelta = null;

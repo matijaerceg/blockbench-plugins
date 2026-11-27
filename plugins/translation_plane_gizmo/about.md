@@ -16,6 +16,8 @@ Enhanced 2D plane gizmo for simultaneous multi-axis translation. Drag colored pl
 - **XZ Plane (Green)**: Moves objects in X and Z directions simultaneously
 - **YZ Plane (Red)**: Moves objects in Y and Z directions simultaneously
 
+With the Pivot tool selected, drag a square to move the rotation pivot on that plane while the model stays in place. Undo restores the whole drag in one step.
+
 When dragging a plane, only that plane remains visible for a cleaner interaction experience.
 
 ## Compatibility
