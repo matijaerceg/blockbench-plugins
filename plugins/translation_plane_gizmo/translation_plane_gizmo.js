@@ -74,6 +74,7 @@
     let dragPointerId = null;
     let pivotDrag = null;
     let initTimeout = null;
+    let removeScaleHandle = null;
 
     /**
      * Check if the current model format supports parent space rotation
@@ -214,8 +215,118 @@
         }
     }
 
+    function getResizeDimensions(element) {
+        const {old_size, oldVertices} = element.temp_data;
+        if (!oldVertices) return old_size;
+        const selection = Project.mesh_selection?.[element.uuid] || Project.spline_selection?.[element.uuid];
+        const keys = selection?.vertices || Object.keys(oldVertices);
+        const bounds = new THREE.Box3();
+        const vertex = new THREE.Vector3();
+        const rotation = new THREE.Quaternion().setFromEuler(Transformer.rotation_selection).invert();
+        for (const key of keys) {
+            bounds.expandByPoint(vertex.fromArray(oldVertices[key]).applyQuaternion(rotation));
+        }
+        return bounds.getSize(vertex).toArray();
+    }
+
+    function installScaleHandle() {
+        const edit = typeof TransformerModule !== 'undefined' && TransformerModule.modules.edit;
+        if (!edit || !THREE.TransformGizmoScale) return;
+        const gizmo = Transformer.children.find(child => child instanceof THREE.TransformGizmoScale);
+        const ring = gizmo?.handles.getObjectByName('E');
+        if (!ring) return;
+
+        // E is Blockbench's center resize handle. Use its drag, snapping and undo lifecycle.
+        const geometry = new THREE.SphereGeometry(0.14, 20, 12);
+        const material = new THREE.MeshBasicMaterial({
+            color: 0xffc75a, transparent: true, depthTest: false, depthWrite: false
+        });
+        const handle = new THREE.Mesh(geometry, material);
+        handle.renderOrder = ring.renderOrder + 1;
+        handle.onBeforeRender = () => material.color.setHex(Transformer.axis === 'E' ? 0xffffff : 0xffc75a);
+        ring.add(handle);
+
+        const picker = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({visible: false}));
+        picker.name = 'E';
+        picker.raycast = function(raycaster, hits) {
+            if (!isGizmoEnabled || !handle.visible || !ring.visible || !gizmo.visible) return;
+            const first = hits.length;
+            THREE.Mesh.prototype.raycast.call(this, raycaster, hits);
+            // The dot renders over the axes, so its footprint takes priority at their intersection.
+            for (let i = first; i < hits.length; i++) hits[i].distance = 0;
+        };
+        gizmo.pickers.add(picker);
+
+        const updateVisibility = () => { handle.visible = !!Modes.edit; };
+        updateVisibility();
+        Blockbench.on('select_mode', updateVisibility);
+        function hoverOnPress(event) {
+            if (!handle.visible || !Transformer.visible || !gizmo.visible || event.button !== 0) return;
+            const preview = getPreview(event);
+            const ray = preview && getRaycaster(event, preview);
+            if (ray && ray.intersectObject(picker).length) {
+                preview.occupyTransformer();
+                // Hover can call preventDefault. Keep the real press available for the native drag.
+                Transformer.dispatchPointerHover(new MouseEvent('mousemove', {
+                    clientX: event.clientX, clientY: event.clientY
+                }));
+            }
+        }
+        document.addEventListener('pointerdown', hoverOnPress, true);
+
+        // Native resize adds a distance to each axis. Weight it by the starting dimensions
+        // so every part gets the same percentage, including across repeated drag updates.
+        const snapshots = new WeakMap();
+        const originalMove = edit.onMove;
+        function resizeProportionally(context) {
+            if (!handle.visible || Toolbox.selected.id !== 'resize_tool' || context.axis !== 'e') {
+                return originalMove.call(this, context);
+            }
+            const selection = [];
+            let longest = 0;
+            for (const element of Outliner.selected) {
+                if (!element.getTypeBehavior('resizable')) continue;
+                const baseline = element.temp_data.oldVertices || element.temp_data.old_size;
+                if (!baseline) continue;
+                let snapshot = snapshots.get(baseline);
+                if (!snapshot) {
+                    snapshot = {size: getResizeDimensions(element), inflate: element.inflate};
+                    snapshots.set(baseline, snapshot);
+                }
+                selection.push([element, snapshot]);
+                longest = Math.max(longest, ...snapshot.size.map(Math.abs));
+            }
+            if (!longest) return;
+            const factor = Math.max(0, 1 + 2 * context.value / longest);
+            for (const [element, {size, inflate}] of selection) {
+                if (typeof inflate === 'number') element.inflate = inflate * factor;
+                // Box and vertex resizing applies the given distance to both sides.
+                const sides = element.temp_data.oldCenter || element.temp_data.oldVertices ? 2 : 1;
+                size.forEach((length, axis) => {
+                    element.resize(Math.abs(length) * (factor - 1) / sides, axis, false, null, true);
+                });
+            }
+            Blockbench.setCursorTooltip(Math.round(factor * 100) + '%');
+            updateSelection();
+        }
+        edit.onMove = resizeProportionally;
+
+        return () => {
+            if (edit.onMove === resizeProportionally) edit.onMove = originalMove;
+            document.removeEventListener('pointerdown', hoverOnPress, true);
+            Blockbench.removeListener('select_mode', updateVisibility);
+            ring.remove(handle);
+            gizmo.pickers.remove(picker);
+            geometry.dispose();
+            material.dispose();
+            picker.material.dispose();
+        };
+    }
+
     function toggleGizmo() {
         isGizmoEnabled = !isGizmoEnabled;
+        if (removeScaleHandle) removeScaleHandle();
+        removeScaleHandle = isGizmoEnabled ? installScaleHandle() : null;
         updatePlaneHandles();
 
         if (menuAction && menuAction.update) {
@@ -778,6 +889,7 @@
         onload() {
             // Defer gizmo creation to ensure canvas is fully ready
             initTimeout = setTimeout(() => {
+                if (isGizmoEnabled && !removeScaleHandle) removeScaleHandle = installScaleHandle();
                 createPlaneHandles();
                 addMouseEvents();
                 
@@ -817,6 +929,8 @@
             }
 
             clearTimeout(initTimeout);
+            if (removeScaleHandle) removeScaleHandle();
+            removeScaleHandle = null;
             onMouseUp();
             removeMouseEvents();
 
