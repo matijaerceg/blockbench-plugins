@@ -13,6 +13,8 @@ Fly Mode adds FPS-style viewport navigation to Blockbench, letting you fly throu
 
 In Edit and Display modes, tap **Space** to cycle **Move → Scale → Rotate → Move**. This uses the Blockbench **Swap Tools** shortcut.
 
+Select an object in the viewport or Outliner and press **F** to center it in every visible 3D view. Each view keeps its angle and zoom. With nothing selected, **F** opens the usual action search.
+
 ### Configuration
 
 - **Keybindings** — all movement keys are rebindable in the Keybindings menu

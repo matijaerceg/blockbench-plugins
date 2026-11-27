@@ -153,10 +153,41 @@
 				return listener;
 			};
 
+			const focusViews = deleteOnUnload(new KeybindItem("fly_mode_focus_selection_all_views", {
+				name: "Center Selection in All Views", icon: "center_focus_strong", category: "view",
+				keybind: new Keybind({key: "F"})
+			}));
+
+			function centerSelectionInAllViews() {
+				const center = new Vector3();
+				if (Modes.display) Transformer.getWorldPosition(center);
+				else center.fromArray(getSelectionCenter()).add(scene.position);
+
+				const offset = new Vector3();
+				for (const preview of Preview.all) {
+					if (preview.offscreen || !preview.canvas.closest("#preview") ||
+						!preview.canvas.getClientRects().length || !preview.controls.enabled) continue;
+					// Translate the camera and its orbit point together to preserve framing scale and angle.
+					offset.subVectors(center, preview.controls.target);
+					preview.camera.position.add(offset);
+					preview.controls.target.copy(center);
+					preview.controls.update();
+				}
+			}
+
 			deleteOnUnload(Blockbench.on("press_key", data => {
 				const {keyCode, repeat} = data.event;
 				// A held flight key can keep repeating after the mouse button is released.
 				if (repeat && captured_until_keyup.has(keyCode)) {
+					data.capture();
+					return;
+				}
+				// F normally opens Action Control. Only take it for a selection in the model workspace.
+				if (!gesture && focusViews.keybind.isTriggered(data.event) &&
+					Project && !Format.image_editor && (Outliner.selected.length || Group.first_selected) &&
+					(Prop.active_panel === 'preview' || Prop.active_panel === 'outliner') &&
+					!data.input_in_focus && !getFocusedTextInput() && !Dialog.open && !Menu.open) {
+					if (!repeat) centerSelectionInAllViews();
 					data.capture();
 					return;
 				}
