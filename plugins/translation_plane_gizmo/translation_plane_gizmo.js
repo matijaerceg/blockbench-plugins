@@ -70,7 +70,9 @@
     let isGizmoEnabled = true;
     let menuAction = null;
     let lastHoveredPlane = null;
-    let cameraEventHandlers = { wheel: null, cameraMove: null };
+    let dragPreview = null;
+    let dragPointerId = null;
+    let initTimeout = null;
 
     /**
      * Check if the current model format supports parent space rotation
@@ -181,7 +183,7 @@
             };
 
             parent.add(mesh);
-            mesh.visible = true;
+            mesh.visible = false;
             planeHandles.push(mesh);
 
         });
@@ -371,35 +373,30 @@
         });   
     }
 
-    function getRaycaster(event) {
+    function getRaycaster(event, preview) {
+        const rect = preview.canvas.getBoundingClientRect();
+        if (!rect.width || !rect.height) return null;
         const raycaster = new THREE.Raycaster();
-
-        let viewportEl = document.getElementById('preview') || 
-                        document.querySelector('#preview canvas') ||
-                        document.querySelector('canvas');
-
-        if (!viewportEl) {
-            return raycaster;
-        }
-
-        const rect = viewportEl.getBoundingClientRect();
-
-        if (rect.width === 0 || rect.height === 0) {
-            return raycaster;
-        }
-
         const mouse = new THREE.Vector2(
             ((event.clientX - rect.left) / rect.width) * 2 - 1,
             -((event.clientY - rect.top) / rect.height) * 2 + 1
         );
 
-        mouse.x = THREE.MathUtils.clamp(mouse.x, -1, 1);
-        mouse.y = THREE.MathUtils.clamp(mouse.y, -1, 1);
-        if (Preview && Preview.selected && Preview.selected.camera) {
-            raycaster.setFromCamera(mouse, Preview.selected.camera);
-        }
-
+        raycaster.setFromCamera(mouse, preview.camera);
         return raycaster;
+    }
+
+    function getPreview(event) {
+        return Preview.all.find(preview => preview.canvas === event.target);
+    }
+
+    function pickVisiblePlane(event, preview) {
+        if (!preview || !isGizmoEnabled || !Transformer.visible || !planeHandles.length) return null;
+        const mode = Toolbox.selected?.transformerMode;
+        if (mode !== 'translate' && mode !== 'move') return null;
+        const ray = getRaycaster(event, preview);
+        if (!ray) return null;
+        return ray.intersectObjects(planeHandles.filter(handle => handle.visible), false)[0];
     }
 
     let hoverUpdateRequestId = null;
@@ -417,45 +414,7 @@
     }
 
     function performHoverUpdate(event) {
-        const mode = Toolbox?.selected?.transformerMode;
-        const isTranslate = mode === 'translate' || mode === 'move';
-        const hasSelection = Outliner && Outliner.selected && Outliner.selected.length > 0;
-        let validSelection = false;
-        
-        if (isEntityFormat()) {
-            if (hasSelection) {
-                validSelection = Outliner.selected.some(el => el);
-            } else {
-                const allGroups = Project && Project.groups ? Project.groups : [];
-                const selectedGroups = allGroups.filter(g => g && g.selected);
-                validSelection = selectedGroups.length > 0;
-            }
-        } else {
-            if (hasSelection) {
-                validSelection = Outliner.selected.some(el => el && (el.from || el.position));
-            }
-        }
-        
-        const shouldShow = !!(Transformer && Transformer.visible && Toolbox && Toolbox.selected && isTranslate && validSelection);
-
-        if (!shouldShow) {
-            if (lastHoveredPlane) {
-                resetPlaneHover(lastHoveredPlane);
-                lastHoveredPlane = null;
-            }
-            return;
-        }
-        if (planeHandles.length === 0) return;
-
-        const ray = getRaycaster(event);
-        const intersects = ray.intersectObjects(planeHandles, true);
-
-        let hoveredPlane = null;
-        if (intersects.length > 0) {
-            if (intersects[0].distance < 100) {
-                hoveredPlane = intersects[0].object;
-            }
-        }
+        const hoveredPlane = pickVisiblePlane(event, getPreview(event))?.object || null;
         if (hoveredPlane !== lastHoveredPlane) {
             if (lastHoveredPlane) {
                 resetPlaneHover(lastHoveredPlane);
@@ -492,54 +451,31 @@
     }
 
     function onMouseMove(event) {
-        if (!isDragging) {
+        if (!isDragging && getPreview(event)) {
             updateHoverState(event);
         }
     }
 
     function onMouseDown(event) {
-        if (event.button !== 0) return;
+        if (event.button !== 0 || event.pointerType === 'touch' || isDragging) return;
+        const preview = getPreview(event);
+        const hit = pickVisiblePlane(event, preview);
+        if (!hit) return;
 
-        const isCanvasTarget = event.target.tagName?.toLowerCase() === 'canvas';
-        if (!isCanvasTarget) return;
-
-        const mode = Toolbox?.selected?.transformerMode;
-        const isTranslate = mode === 'translate' || mode === 'move';
-        const hasSelection = Outliner && Outliner.selected && Outliner.selected.length > 0;
-        let validSelection = false;
-        
-        if (isEntityFormat()) {
-            if (hasSelection) {
-                validSelection = Outliner.selected.some(el => el);
-            } else {
-                const allGroups = Project && Project.groups ? Project.groups : [];
-                const selectedGroups = allGroups.filter(g => g && g.selected);
-                validSelection = selectedGroups.length > 0;
-            }
-        } else {
-            if (hasSelection) {
-                validSelection = Outliner.selected.some(el => el && (el.from || el.position));
-            }
-        }
-        
-        const shouldShow = !!(Transformer && Transformer.visible && Toolbox && Toolbox.selected && isTranslate && validSelection);
-
-        if (!shouldShow) return;
-
-        const ray = getRaycaster(event);
-        const intersects = ray.intersectObjects(planeHandles, true);
-
-        if (intersects.length === 0) return;
-
+        // Blockbench selects the model on canvas pointerdown. Claim only a handle hit
+        // during capture, before the selection or the native transform can change.
         event.preventDefault();
         event.stopPropagation();
         event.stopImmediatePropagation();
 
-        event.isPlaneGizmoInteraction = true;
+        Preview.selected = preview;
+        dragPreview = preview;
+        dragPointerId = event.pointerId;
+        preview.canvas.setPointerCapture(dragPointerId);
 
         isDragging = true;
-        currentDragPlane = intersects[0].object;
-        dragStartPoint = intersects[0].point.clone();
+        currentDragPlane = hit.object;
+        dragStartPoint = hit.point.clone();
         dragAppliedDelta = new THREE.Vector3(0, 0, 0);
 
         if (PLANE_CONFIG.enableUndo && Undo && Undo.initEdit) {
@@ -550,15 +486,14 @@
                 outliner: true
             });
         }
-
-        document.addEventListener('mousemove', onMouseMoveDrag, true);
-        document.addEventListener('mouseup', onMouseUp, true);
     }
 
     function onMouseMoveDrag(event) {
-        if (!isDragging || !currentDragPlane || !Outliner.selected) return;
+        if (!isDragging || event.pointerId !== dragPointerId) return;
+        event.stopPropagation();
 
-        const ray = getRaycaster(event);
+        const ray = getRaycaster(event, dragPreview);
+        if (!ray) return;
         const planeName = currentDragPlane.userData.planeName;
         const plane = new THREE.Plane();
 
@@ -648,7 +583,8 @@
     }
 
     function onMouseUp(event) {
-        if (!isDragging) return;
+        if (!isDragging || (event && event.pointerId !== dragPointerId)) return;
+        event?.stopPropagation();
 
         if (PLANE_CONFIG.enableUndo && Undo && Undo.finishEdit) {
             Undo.finishEdit('Plane Translation');
@@ -659,8 +595,11 @@
         dragStartPoint = null;
         dragAppliedDelta = null;
 
-        document.removeEventListener('mousemove', onMouseMoveDrag, { passive: false, capture: true });
-        document.removeEventListener('mouseup', onMouseUp, { passive: false, capture: true });
+        if (dragPreview.canvas.hasPointerCapture(dragPointerId)) {
+            dragPreview.canvas.releasePointerCapture(dragPointerId);
+        }
+        dragPreview = null;
+        dragPointerId = null;
 
         if (Canvas && Canvas.updateView) {
                 Canvas.updateView({
@@ -676,15 +615,19 @@
     }
 
     function addMouseEvents() {
-        const canvas = document.querySelector('canvas');
-        if (canvas) {
-            canvas.addEventListener('mousemove', onMouseMove, { passive: true });
-            canvas.addEventListener('mousedown', onMouseDown, true);
-            canvas.addEventListener('mouseleave', onMouseLeave, { passive: true });
-        }
+        document.addEventListener('pointerdown', onMouseDown, true);
+        document.addEventListener('pointermove', onMouseMoveDrag, true);
+        document.addEventListener('pointerup', onMouseUp, true);
+        document.addEventListener('pointercancel', onMouseUp, true);
+        document.addEventListener('lostpointercapture', onMouseUp, true);
+        document.addEventListener('pointermove', onMouseMove);
+        document.addEventListener('pointerout', onMouseLeave);
     }
 
     function onMouseLeave(event) {
+        if (!getPreview(event)) return;
+        cancelAnimationFrame(hoverUpdateRequestId);
+        hoverUpdateRequestId = null;
         if (lastHoveredPlane) {
             resetPlaneHover(lastHoveredPlane);
             lastHoveredPlane = null;
@@ -692,21 +635,13 @@
     }
 
     function removeMouseEvents() {
-        const canvas = document.querySelector('canvas');
-        if (canvas) {
-            canvas.removeEventListener('mousemove', onMouseMove, { passive: true });
-            canvas.removeEventListener('mousedown', onMouseDown, true);
-            canvas.removeEventListener('mouseleave', onMouseLeave, { passive: true });
-
-            if (cameraEventHandlers.wheel) {
-                canvas.removeEventListener('wheel', cameraEventHandlers.wheel, { passive: true });
-            }
-            if (cameraEventHandlers.cameraMove) {
-                canvas.removeEventListener('mousemove', cameraEventHandlers.cameraMove, { passive: true });
-            }
-        }
-        document.removeEventListener('mousemove', onMouseMoveDrag, { passive: false, capture: true });
-        document.removeEventListener('mouseup', onMouseUp, { passive: false, capture: true });
+        document.removeEventListener('pointerdown', onMouseDown, true);
+        document.removeEventListener('pointermove', onMouseMoveDrag, true);
+        document.removeEventListener('pointerup', onMouseUp, true);
+        document.removeEventListener('pointercancel', onMouseUp, true);
+        document.removeEventListener('lostpointercapture', onMouseUp, true);
+        document.removeEventListener('pointermove', onMouseMove);
+        document.removeEventListener('pointerout', onMouseLeave);
     }
 
     function removePlaneHandles() {
@@ -788,7 +723,7 @@
 
         onload() {
             // Defer gizmo creation to ensure canvas is fully ready
-            setTimeout(() => {
+            initTimeout = setTimeout(() => {
                 createPlaneHandles();
                 addMouseEvents();
                 
@@ -819,23 +754,6 @@
                 }
             }, 50);
 
-            const canvas = document.querySelector('canvas');
-            if (canvas) {
-                cameraEventHandlers.wheel = () => {
-                    if (isGizmoEnabled && Transformer && Transformer.visible) {
-                        updatePlaneHandles();
-                    }
-                };
-                canvas.addEventListener('wheel', cameraEventHandlers.wheel, { passive: true });
-
-                cameraEventHandlers.cameraMove = (event) => {
-                    if (isGizmoEnabled && Transformer && Transformer.visible && 
-                        (event.buttons === 2 || event.buttons === 4)) {
-                        updatePlaneHandles();
-                    }
-                };
-                canvas.addEventListener('mousemove', cameraEventHandlers.cameraMove, { passive: true });
-            }
         },
 
         onunload() {
@@ -844,6 +762,8 @@
                 hoverUpdateRequestId = null;
             }
 
+            clearTimeout(initTimeout);
+            onMouseUp();
             removeMouseEvents();
 
             if (updateInterval) {
@@ -871,7 +791,7 @@
 
             gizmoGroup = null;
             lastHoveredPlane = null;
-            cameraEventHandlers = { wheel: null, cameraMove: null };
+
         }
     });
 })()
