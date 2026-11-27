@@ -91,6 +91,24 @@
 			}));
 			MenuBar.menus.view.addAction(fly_mode_toggle);
 
+			// Extend the native Swap Tools action so its shortcut and normal input routing still apply.
+			const swapTools = BarItems.swap_tools;
+			const originalSwap = swapTools.onClick;
+			const transformTools = [BarItems.move_tool, BarItems.resize_tool, BarItems.rotate_tool];
+			function cycleTransformTools(event) {
+				if (!(Modes.edit || Modes.display) || !transformTools.includes(Toolbox.selected)) {
+					return originalSwap.call(this, event);
+				}
+				if (event?.repeat) return;
+				const available = transformTools.filter(tool => Condition(tool.condition));
+				const current = available.indexOf(Toolbox.selected);
+				if (available.length) available[(current + 1) % available.length].select();
+			}
+			swapTools.onClick = cycleTransformTools;
+			disposers.push(() => {
+				if (swapTools.onClick === cycleTransformTools) swapTools.onClick = originalSwap;
+			});
+
 			// Reserve the native camera controls on press, but keep a tap as a context click.
 			let gesture = null;
 			let activation_timer = null;

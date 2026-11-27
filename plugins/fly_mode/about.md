@@ -11,6 +11,8 @@ Fly Mode adds FPS-style viewport navigation to Blockbench, letting you fly throu
 5. Use **Q** to descend and **E** to rise vertically, even when looking up or down. Both keys are rebindable.
 6. Scroll the **mouse wheel** while flying to adjust movement speed on the fly.
 
+In Edit and Display modes, tap **Space** to cycle **Move → Scale → Rotate → Move**. This uses the Blockbench **Swap Tools** shortcut.
+
 ### Configuration
 
 - **Keybindings** — all movement keys are rebindable in the Keybindings menu
